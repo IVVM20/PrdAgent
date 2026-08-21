@@ -1,0 +1,9 @@
+fastapi
+uvicorn
+pydantic
+langgraph
+langchain-openai
+./gpt-researcher
+beautifulsoup4
+duckduckgo-search
+duckduckgo-search
