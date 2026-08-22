@@ -15,10 +15,25 @@ api = FastAPI()
 api.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 class ReviewRequest(BaseModel):
-    user_input: str
+    user_input: Optional[str] = None
+    requirements_markdown: Optional[str] = None
     thread_id: str
     reviews: Optional[List[dict]] = None # Maps to UserReview
-    is_demo: bool = False
+    is_demo: Optional[bool] = None
+    template_id: Optional[str] = None
+    
+    # Confluence Config
+    confluence_space: Optional[str] = None
+    confluence_api_token: Optional[str] = None
+    confluence_domain: Optional[str] = None
+    confluence_email: Optional[str] = None
+
+class ResumeRequest(BaseModel):
+    thread_id: str
+    confluence_page_id: str
+    confluence_api_token: str
+    confluence_domain: str
+    confluence_email: str
 
 @api.post("/api/generate-prd")
 async def generate_prd_endpoint(req: ReviewRequest):
@@ -27,15 +42,23 @@ async def generate_prd_endpoint(req: ReviewRequest):
         
         if req.reviews:
             inputs = {"user_reviews": req.reviews}
-            # Skip straight to Impact Analysis to calculate blast radius
-            # Assuming standard stream will handle the start correctly or we might need to route manually.
-            # Using standard stream updates:
             stream = app.astream(inputs, config=config, stream_mode="updates") 
-            # Note: Langgraph routing needs to know to start at impact_analysis if reviews are provided.
-            # In a real app we might manually update state and jump to a node, or rely on a conditional entry point.
-            # For simplicity, we just pass the stream and assume it works or we refine the entrypoint.
         else:
-            inputs = {"raw_input": req.user_input, "diagram_retries": 0, "invalidated_blocks": [], "is_demo": req.is_demo}
+            template = req.template_id or ("demo" if req.is_demo else "standard")
+            corpus = req.requirements_markdown or req.user_input or ""
+            
+            inputs = {
+                "raw_input": corpus,
+                "template_id": template,
+                "diagram_retries": 0, 
+                "invalidated_blocks": [], 
+                "confluence_space": req.confluence_space or os.environ.get("CONFLUENCE_SPACE"),
+                "confluence_api_token": req.confluence_api_token or os.environ.get("CONFLUENCE_API_TOKEN"),
+                "confluence_domain": req.confluence_domain or os.environ.get("CONFLUENCE_DOMAIN"),
+                "confluence_email": req.confluence_email or os.environ.get("CONFLUENCE_EMAIL"),
+                "confluence_page_id": None,
+                "current_block_index": 0
+            }
             stream = app.astream(inputs, config=config, stream_mode="updates")
             
         async for output in stream:
@@ -47,10 +70,38 @@ async def generate_prd_endpoint(req: ReviewRequest):
                 }
                 yield f"data: {json.dumps(payload)}\n\n"
                 
-                if node_name == "compiler":
+                if node_name == "compiler" or node_name == "done":
                     final_payload = {
                         "node": "done",
-                        "markdown": state_update["final_markdown"],
+                        "markdown": state_update.get("final_markdown", ""),
+                        "is_complete": True
+                    }
+                    yield f"data: {json.dumps(final_payload)}\n\n"
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+@api.post("/api/resume-prd")
+async def resume_prd_endpoint(req: ResumeRequest):
+    async def event_generator():
+        config = {"configurable": {"thread_id": req.thread_id}}
+        
+        # When resuming, LangGraph uses the checkpoint saved in SQLite via checkpointer.
+        # We simply call app.astream(None, config) to resume from the last saved state!
+        stream = app.astream(None, config=config, stream_mode="updates")
+            
+        async for output in stream:
+            for node_name, state_update in output.items():
+                payload = {
+                    "node": node_name,
+                    "message": f"Finished executing: {node_name}",
+                    "is_complete": False
+                }
+                yield f"data: {json.dumps(payload)}\n\n"
+                
+                if node_name == "compiler" or node_name == "done":
+                    final_payload = {
+                        "node": "done",
+                        "markdown": state_update.get("final_markdown", ""),
                         "is_complete": True
                     }
                     yield f"data: {json.dumps(final_payload)}\n\n"

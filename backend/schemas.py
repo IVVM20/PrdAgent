@@ -45,6 +45,7 @@ class ContentBlock(BaseModel):
     mermaid_code: Optional[str] = None
     validation_status: DiagramValidationStatus = DiagramValidationStatus.PENDING
     validation_error: Optional[str] = None
+    image_path: Optional[str] = None
 
 class HLDSection(BaseModel):
     section_id: str
@@ -76,4 +77,12 @@ class PRDGeneratorState(TypedDict):
     diagram_retries: int
     final_markdown: str
     invalidated_blocks: List[str]
-    is_demo: bool
+    template_id: str
+    
+    # Confluence Tracking
+    confluence_space: Optional[str]
+    confluence_api_token: Optional[str]
+    confluence_domain: Optional[str]
+    confluence_email: Optional[str]
+    confluence_page_id: Optional[str]
+    current_block_index: int

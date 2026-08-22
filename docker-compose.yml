@@ -18,6 +18,12 @@ services:
       - FAST_LLM_MODEL=${OPENROUTER_MODEL:-deepseek/deepseek-v4-flash-0731}
       - SMART_LLM_MODEL=${OPENROUTER_MODEL:-deepseek/deepseek-v4-flash-0731}
       - OPENAI_API_BASE=https://openrouter.ai/api/v1
+      
+      # Confluence Config
+      - CONFLUENCE_SPACE=${CONFLUENCE_SPACE}
+      - CONFLUENCE_DOMAIN=${CONFLUENCE_DOMAIN}
+      - CONFLUENCE_EMAIL=${CONFLUENCE_EMAIL}
+      - CONFLUENCE_API_TOKEN=${CONFLUENCE_API_TOKEN}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:

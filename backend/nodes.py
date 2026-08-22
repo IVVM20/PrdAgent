@@ -14,6 +14,8 @@ from .schemas import (
     PRDGeneratorState,
     InceptionSeed,
     DocumentBlueprint,
+    SectionBlueprint,
+    BlockSpecification,
     HLDDocument,
     HLDSection,
     ContentBlock,
@@ -29,23 +31,94 @@ llm = ChatOpenAI(
     temperature=0.1
 )
 
+from .confluence import ConfluenceManager
+
+def get_confluence(state: PRDGeneratorState) -> ConfluenceManager:
+    if state.get("confluence_domain") and state.get("confluence_email") and state.get("confluence_api_token"):
+        return ConfluenceManager(
+            domain=state["confluence_domain"],
+            email=state["confluence_email"],
+            api_token=state["confluence_api_token"]
+        )
+    return None
+
+def generate_status_table(current_phase: str, details: str) -> str:
+    phases = ["Inception", "Blueprint", "Drafting", "Diagramming", "Validation", "Compilation"]
+    
+    html = '<table class="confluenceTable"><tbody>'
+    html += '<tr><th class="confluenceTh">Phase</th><th class="confluenceTh">Status</th><th class="confluenceTh">Details</th></tr>'
+    
+    for phase in phases:
+        if phase == current_phase:
+            status_badge = '<ac:emoticon ac:name="warning" /> <strong>IN PROGRESS</strong>'
+            row_details = details
+        elif phases.index(phase) < phases.index(current_phase):
+            status_badge = '<ac:emoticon ac:name="tick" /> DONE'
+            row_details = "Completed successfully."
+        else:
+            status_badge = '<ac:emoticon ac:name="minus" /> PENDING'
+            row_details = "Waiting in queue..."
+            
+        html += f'<tr><td class="confluenceTd"><strong>{phase}</strong></td><td class="confluenceTd">{status_badge}</td><td class="confluenceTd">{row_details}</td></tr>'
+        
+    html += '</tbody></table>'
+    return html
+
 class ResearchQueries(BaseModel):
     queries: list[str]
 
 def inception_node(state: PRDGeneratorState):
     """Parses raw input into a structured Seed of Truth."""
-    logger.info(f"Starting Inception Phase for input: {state['raw_input']}")
-    prompt = f"Extract the core architecture seed, constraints, and POC spikes from: {state['raw_input']}"
-    seed = llm.with_structured_output(InceptionSeed).invoke(prompt)
+    import json
+    
+    logger.info(f"Starting Inception Phase. Corpus length: {len(state['raw_input'])}")
+    prompt = f"Extract the core architecture seed, constraints, and POC spikes from the following requirements corpus:\n\n{state['raw_input']}"
+    
+    try:
+        seed = llm.with_structured_output(InceptionSeed).invoke(prompt)
+    except Exception as e:
+        logger.warning(f"Structured output failed ({e}), attempting raw JSON parse fallback...")
+        # Fallback if deepseek wraps in markdown
+        raw_resp = llm.invoke(prompt + "\n\nCRITICAL: OUTPUT ONLY RAW JSON. NO MARKDOWN. NO ```json")
+        content = raw_resp.content.replace("```json", "").replace("```", "").strip()
+        if "</think>" in content:
+            content = content.split("</think>")[-1].strip()
+        try:
+            data = json.loads(content)
+            seed = InceptionSeed(**data)
+        except Exception as inner_e:
+            logger.error(f"Fallback parse failed: {inner_e}. Using dummy seed.")
+            seed = InceptionSeed(
+                project_name="Untitled Project",
+                problem_statement="Could not extract problem statement due to parsing error.",
+                asrs=["Scalability"],
+                hard_constraints=[],
+                poc_findings=[]
+            )
+        
     logger.info(f"Inception Phase Complete: Recognized project '{seed.project_name}'")
-    return {"inception_seed": seed, "invalidated_blocks": []}
+    
+    confluence_page_id = state.get("confluence_page_id")
+    cfm = get_confluence(state)
+    if cfm and not confluence_page_id:
+        import time
+        title = f"Architecture: {seed.project_name} ({int(time.time())})"
+        state_html = generate_status_table("Blueprint", "Recognized project. Generating document structure...")
+        confluence_page_id = cfm.create_page(space=state["confluence_space"], title=title, initial_html=state_html)
+        logger.info(f"Created Confluence page ID: {confluence_page_id}")
+    elif cfm and confluence_page_id:
+        state_html = generate_status_table("Blueprint", "Resuming pipeline...")
+        cfm.update_state_table(confluence_page_id, None, state_html)
+
+    return {"inception_seed": seed, "invalidated_blocks": [], "confluence_page_id": confluence_page_id}
 
 def blueprint_node(state: PRDGeneratorState):
     """Designs the document structure based on the Seed."""
-    logger.info(f"Starting Blueprint Phase for '{state['inception_seed'].project_name}'.")
+    logger.info(f"Starting Blueprint Phase for '{state['inception_seed'].project_name}'. Template: {state.get('template_id')}")
     
-    if state.get("is_demo"):
-        logger.info("DEMO MODE: Hardcoding a very short blueprint to prevent LLM hallucinations.")
+    # 1. Base Blueprint generation based on template_id
+    if state.get("template_id") == "demo" or state.get("is_demo"):
+        logger.info("TEMPLATE [demo]: Using hardcoded short blueprint.")
         blueprint = DocumentBlueprint(
             chapters=[
                 SectionBlueprint(
@@ -55,26 +128,48 @@ def blueprint_node(state: PRDGeneratorState):
                         BlockSpecification(
                             block_id="text_1",
                             block_type="markdown",
-                            intent="Describe the serverless AWS components (API Gateway, Lambda, DynamoDB, S3) and how they fit together."
+                            intent="Describe the core components and how they fit together."
                         ),
                         BlockSpecification(
                             block_id="diagram_1",
                             block_type="diagram",
-                            intent="A flowchart showing the request path from User -> API Gateway -> Lambda -> DynamoDB."
+                            intent="A flowchart showing the request path."
                         )
                     ]
                 )
             ]
         )
-        return {"blueprint": blueprint, "research_cache": {}}
+    else:
+        logger.info("TEMPLATE [standard]: Calling LLM to dynamically author blueprint.")
+        prompt = f"""
+        Create an HLD document blueprint for {state['inception_seed'].project_name}. 
+        Define exact sections and block types.
+        IMPORTANT: You must output ONLY a valid JSON object matching the requested schema.
+        """
+        blueprint = llm.with_structured_output(DocumentBlueprint).invoke(prompt)
 
-    prompt = f"""
-    Create an HLD document blueprint for {state['inception_seed'].project_name}. 
-    Define exact sections and block types.
-    IMPORTANT: You must output ONLY a valid JSON object matching the requested schema.
-    """
-    blueprint = llm.with_structured_output(DocumentBlueprint).invoke(prompt)
+    # 2. Inject the Original Requirements block at the very beginning
+    logger.info("Injecting Original Requirements chapter into blueprint...")
+    original_reqs_chapter = SectionBlueprint(
+        section_id="original_requirements",
+        title="Original Requirements Context",
+        required_blocks=[
+            BlockSpecification(
+                block_id="raw_requirements_block",
+                block_type="markdown",
+                intent="RAW_REQUIREMENTS"
+            )
+        ]
+    )
+    blueprint.chapters.insert(0, original_reqs_chapter)
+    
     logger.info(f"Blueprint Phase Complete: Designed {len(blueprint.chapters)} chapters.")
+    
+    cfm = get_confluence(state)
+    if cfm and state.get("confluence_page_id"):
+        state_html = generate_status_table("Drafting", f"Blueprint created {len(blueprint.chapters)} chapters. Starting drafting Phase...")
+        cfm.update_state_table(state["confluence_page_id"], None, state_html)
+        
     return {"blueprint": blueprint, "research_cache": {}}
 
 async def research_node(state: PRDGeneratorState):
@@ -83,13 +178,16 @@ async def research_node(state: PRDGeneratorState):
     return {"research_cache": cache}
 
 async def drafting_node(state: PRDGeneratorState):
-    """Drafts text sequentially with Just-In-Time targeted web research."""
+    """Drafts text sequentially with Just-In-Time targeted web research, yielding after every block."""
     from pydantic import BaseModel
+    import markdown
+    
     blueprint = state["blueprint"]
     cache = state["research_cache"]
     seed = state["inception_seed"]
     invalidated = state.get("invalidated_blocks", [])
     hld_doc = state.get("hld_document") or HLDDocument(title=seed.project_name, sections=[])
+    current_index = state.get("current_block_index", 0)
     
     global_context = (
         f"Project: {seed.project_name}\n"
@@ -97,77 +195,14 @@ async def drafting_node(state: PRDGeneratorState):
         f"Constraints: {', '.join(seed.hard_constraints)}\n"
     )
 
-    if not hld_doc.sections:
-        accumulated_document = ""
-        logger.info(f"Starting Drafting Phase for {len(blueprint.chapters)} chapters...")
-        for sec_bp in blueprint.chapters:
-            logger.info(f"Drafting Section: {sec_bp.title}")
-            section = HLDSection(section_id=sec_bp.section_id, title=sec_bp.title)
-            accumulated_document += f"\n## {sec_bp.title}\n"
+    # Flatten blueprint to address blocks by index
+    flattened = []
+    for sec_bp in blueprint.chapters:
+        for block_bp in sec_bp.required_blocks:
+            flattened.append((sec_bp, block_bp))
             
-            for idx, block_bp in enumerate(sec_bp.required_blocks):
-                logger.info(f"  -> Drafting Block {idx+1}/{len(sec_bp.required_blocks)}: {block_bp.intent}")
-                if block_bp.block_type == "diagram":
-                    section.blocks.append(ContentBlock(block_id=block_bp.block_id, block_type="diagram", intent=block_bp.intent))
-                    accumulated_document += f"[Diagram placeholder: {block_bp.intent}]\n"
-                    logger.info("  -> Placeholder inserted for diagram.")
-                    continue
-                
-                # --- JUST-IN-TIME RESEARCH ---
-                block_cache = ""
-                if state.get("is_demo"):
-                    logger.info("  -> DEMO MODE: Skipping research to save time.")
-                else:
-                    research_prompt = f"""
-                    You are writing the next block for the section '{sec_bp.title}'.
-                    Intent for this block: {block_bp.intent}
-                    
-                    Global Context:
-                    {global_context}
-                    
-                    Generate a list of 0 to 2 highly targeted web search queries that you need to search on Brave to double-check best practices or technical limits before writing this block.
-                    If you already know exactly what to write and don't need to search the web, return an empty list [].
-                    """
-                    logger.info("  -> Determining required research...")
-                    try:
-                        q_res = await llm.with_structured_output(ResearchQueries).ainvoke(research_prompt)
-                        queries_to_run = q_res.queries
-                    except Exception as e:
-                        logger.warning(f"  -> Failed to generate research questions: {e}. Skipping research for this block.")
-                        queries_to_run = []
-                    
-                    for q in queries_to_run:
-                        if q not in cache:
-                            logger.info(f"  -> Running Search: '{q}'")
-                            try:
-                                researcher = GPTResearcher(query=q, report_type="research_report")
-                                await researcher.conduct_research()
-                                report = await researcher.write_report()
-                                cache[q] = report
-                            except Exception as e:
-                                logger.error(f"  -> Search failed: {e}")
-                        block_cache += f"\nResearch Context for '{q}':\n{cache.get(q, 'N/A')}\n"
-                
-                # --- DRAFTING ---
-                prompt = (
-                    f"Global Context:\n{global_context}\n\n"
-                    f"Targeted Research Gathered:\n{block_cache}\n\n"
-                    f"Document Written So Far:\n{accumulated_document}\n\n"
-                    f"Instruction: You are writing the next block for the section '{sec_bp.title}'.\n"
-                    f"Intent for this block: {block_bp.intent}\n"
-                    f"Write ONLY the Markdown content for this specific block. Make sure it flows naturally from the previous text."
-                )
-                
-                resp = await llm.ainvoke(prompt)
-                content = resp.content
-                section.blocks.append(ContentBlock(block_id=block_bp.block_id, block_type=block_bp.block_type, text_payload=content))
-                accumulated_document += f"{content}\n"
-                logger.info("  -> Block content generated successfully.")
-                
-            hld_doc.sections.append(section)
-        logger.info("Drafting Phase Complete.")
-    else:
-        # Rewrites
+    if current_index >= len(flattened):
+        # Rewrites handling if not finished
         for section in hld_doc.sections:
             for block in section.blocks:
                 if block.block_id in invalidated and block.block_type != "diagram":
@@ -179,8 +214,112 @@ async def drafting_node(state: PRDGeneratorState):
                     )
                     resp = await llm.ainvoke(prompt)
                     block.text_payload = resp.content
-                    
-    return {"hld_document": hld_doc, "diagram_retries": 0, "research_cache": cache}
+        return {"hld_document": hld_doc, "diagram_retries": 0, "research_cache": cache, "current_block_index": current_index}
+        
+    sec_bp, block_bp = flattened[current_index]
+    logger.info(f"Drafting Section: {sec_bp.title} | Block {current_index + 1}/{len(flattened)}")
+    
+    # Ensure section exists in doc
+    section = next((s for s in hld_doc.sections if s.section_id == sec_bp.section_id), None)
+    if not section:
+        section = HLDSection(section_id=sec_bp.section_id, title=sec_bp.title)
+        hld_doc.sections.append(section)
+        
+    # Reconstruct document so far for context
+    accumulated_document = ""
+    for sec in hld_doc.sections:
+        accumulated_document += f"\n## {sec.title}\n"
+        for b in sec.blocks:
+            if b.text_payload:
+                accumulated_document += f"{b.text_payload}\n"
+            elif b.block_type == "diagram":
+                accumulated_document += f"[Diagram placeholder: {b.intent}]\n"
+
+    new_html_content = ""
+    if block_bp.block_type == "diagram":
+        logger.info("  -> Placeholder inserted for diagram.")
+        section.blocks.append(ContentBlock(block_id=block_bp.block_id, block_type="diagram", intent=block_bp.intent))
+        new_html_content = f"<p><em>[Diagram pending generation: {block_bp.intent}]</em></p>"
+    elif block_bp.intent == "RAW_REQUIREMENTS":
+        logger.info("  -> Injecting exact original markdown requirements.")
+        content = f"```markdown\n{state.get('raw_input', 'No input provided.')}\n```"
+        section.blocks.append(ContentBlock(block_id=block_bp.block_id, block_type=block_bp.block_type, text_payload=content))
+        new_html_content = markdown.markdown(content)
+        if len(section.blocks) == 1:
+            new_html_content = f"<h2>{sec_bp.title}</h2>\n" + new_html_content
+    else:
+        # --- JUST-IN-TIME RESEARCH ---
+        block_cache = ""
+        if state.get("template_id") == "demo" or state.get("is_demo"):
+            logger.info("  -> TEMPLATE [demo]: Skipping research to save time.")
+        else:
+            research_prompt = f"""
+            You are writing the next block for the section '{sec_bp.title}'.
+            Intent for this block: {block_bp.intent}
+            
+            Global Context:
+            {global_context}
+            
+            Generate a list of 0 to 2 highly targeted web search queries that you need to search on Brave to double-check best practices or technical limits before writing this block.
+            If you already know exactly what to write and don't need to search the web, return an empty list [].
+            """
+            logger.info("  -> Determining required research...")
+            try:
+                q_res = await llm.with_structured_output(ResearchQueries).ainvoke(research_prompt)
+                queries_to_run = q_res.queries
+            except Exception as e:
+                logger.warning(f"  -> Failed to generate research questions: {e}. Skipping research for this block.")
+                queries_to_run = []
+            
+            for q in queries_to_run:
+                if q not in cache:
+                    logger.info(f"  -> Running Search: '{q}'")
+                    try:
+                        researcher = GPTResearcher(query=q, report_type="research_report")
+                        await researcher.conduct_research()
+                        report = await researcher.write_report()
+                        cache[q] = report
+                    except Exception as e:
+                        logger.error(f"  -> Search failed: {e}")
+                block_cache += f"\nResearch Context for '{q}':\n{cache.get(q, 'N/A')}\n"
+        
+        # --- DRAFTING ---
+        prompt = (
+            f"Global Context:\n{global_context}\n\n"
+            f"Targeted Research Gathered:\n{block_cache}\n\n"
+            f"Document Written So Far:\n{accumulated_document}\n\n"
+            f"Instruction: You are writing the next block for the section '{sec_bp.title}'.\n"
+            f"Intent for this block: {block_bp.intent}\n"
+            f"Write ONLY the Markdown content for this specific block. Make sure it flows naturally from the previous text.\n"
+            f"CRITICAL INSTRUCTION: Do NOT write ANY Mermaid diagrams (```mermaid ... ```) inside this text block. Diagrams are handled in a completely separate node. Output ONLY markdown text."
+        )
+        
+        resp = await llm.ainvoke(prompt)
+        content = resp.content
+        section.blocks.append(ContentBlock(block_id=block_bp.block_id, block_type=block_bp.block_type, text_payload=content))
+        logger.info("  -> Block content generated successfully.")
+        
+        # Convert drafted markdown block to simple HTML to append to Confluence
+        new_html_content = markdown.markdown(content)
+        # If this is the first block of a new section, prepend the H2 header
+        if len(section.blocks) == 1:
+            new_html_content = f"<h2>{sec_bp.title}</h2>\n" + new_html_content
+
+    # --- INCREMENTAL CONFLUENCE SYNC ---
+    cfm = get_confluence(state)
+    if cfm and state.get("confluence_page_id"):
+        cfm.append_to_page(state["confluence_page_id"], None, new_html_content)
+        
+        state_html = generate_status_table(
+            "Drafting", 
+            f"Drafted block {current_index + 1} of {len(flattened)}.<br/>Currently drafting section: {sec_bp.title}"
+        )
+        if current_index + 1 == len(flattened):
+             state_html = generate_status_table("Diagramming", "Drafting complete. Starting diagramming phase...")
+             
+        cfm.update_state_table(state["confluence_page_id"], None, state_html)
+
+    return {"hld_document": hld_doc, "current_block_index": current_index + 1, "research_cache": cache}
 
 async def diagrammer_node(state: PRDGeneratorState):
     import asyncio
@@ -222,6 +361,18 @@ async def diagrammer_node(state: PRDGeneratorState):
             block.mermaid_code = code
             block.validation_status = DiagramValidationStatus.PENDING
             
+            cfm = get_confluence(state)
+            if cfm and state.get("confluence_page_id"):
+                code_safe = code.replace('<', '&lt;').replace('>', '&gt;')
+                code_macro = f'''
+                <ac:structured-macro ac:name="code">
+                  <ac:parameter ac:name="language">mermaid</ac:parameter>
+                  <ac:plain-text-body><![CDATA[{code_safe}]]></ac:plain-text-body>
+                </ac:structured-macro>
+                <p><em>[Validating diagram image...]</em></p>
+                '''
+                cfm.append_to_page(state["confluence_page_id"], title=None, append_html=code_macro)
+            
     tasks = []
     for section in doc.sections:
         for block in section.blocks:
@@ -229,6 +380,11 @@ async def diagrammer_node(state: PRDGeneratorState):
             
     if tasks:
         await asyncio.gather(*tasks)
+        
+    cfm = get_confluence(state)
+    if cfm and state.get("confluence_page_id"):
+        state_html = generate_status_table("Validation", "Diagrams generated. Validating syntax with Mermaid compiler...")
+        cfm.update_state_table(state["confluence_page_id"], None, state_html)
                 
     return {"hld_document": doc, "diagram_retries": state.get("diagram_retries", 0) + 1}
 
@@ -260,6 +416,7 @@ def linter_node(state: PRDGeneratorState):
                     # PUPPETEER_EXECUTABLE_PATH is needed if running as root without sandbox
                     env = os.environ.copy()
                     env["PUPPETEER_SKIP_CHROMIUM_DOWNLOAD"] = "true"
+                    env["PUPPETEER_EXECUTABLE_PATH"] = "/usr/bin/chromium"
                     
                     # Call mmdc with puppeteer sandbox disabled
                     cmd = [
@@ -270,11 +427,12 @@ def linter_node(state: PRDGeneratorState):
                         "--puppeteerConfigFile", "/app/backend/puppeteer-config.json"
                     ]
                     
-                    result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+                    result = subprocess.run(cmd, capture_output=True, text=True, timeout=15, env=env)
                     
                     if result.returncode == 0:
                         block.validation_status = DiagramValidationStatus.VALID
                         block.validation_error = None
+                        block.image_path = temp_out_path
                     else:
                         block.validation_status = DiagramValidationStatus.SYNTAX_ERROR
                         # Truncate the error message so we don't overwhelm the LLM
@@ -286,27 +444,67 @@ def linter_node(state: PRDGeneratorState):
                     block.validation_status = DiagramValidationStatus.SYNTAX_ERROR
                     block.validation_error = f"System Error running compiler: {e}"
                 finally:
-                    # Cleanup
+                    # Cleanup the input MMD file
                     if os.path.exists(temp_in_path):
                         os.remove(temp_in_path)
-                    if os.path.exists(temp_out_path):
+                    # Only delete the PNG if validation failed (if it succeeded, compiler_node will upload and delete it)
+                    if block.validation_status != DiagramValidationStatus.VALID and os.path.exists(temp_out_path):
                         os.remove(temp_out_path)
                     
     return {"hld_document": doc}
 
 def compiler_node(state: PRDGeneratorState):
-    """Serializes the fully validated AST into a single Markdown document."""
+    """Compiles the final markdown document and updates Confluence with attached images."""
+    import markdown
+    import uuid
     doc = state["hld_document"]
-    markdown_lines = [f"# {doc.title}\n"]
+    
+    final_md = f"# {doc.title}\n\n"
+    final_html = f"<h1>{doc.title}</h1>\n"
+    
+    cfm = get_confluence(state)
+    page_id = state.get("confluence_page_id")
+    
     for section in doc.sections:
-        markdown_lines.append(f"## {section.title}\n")
+        final_md += f"## {section.title}\n\n"
+        final_html += f"<h2>{section.title}</h2>\n"
         for block in section.blocks:
             if block.block_type == "diagram":
-                markdown_lines.append(f"```mermaid\n{block.mermaid_code}\n```\n")
-            else:
-                markdown_lines.append(f"{block.text_payload}\n")
+                final_md += f"```mermaid\n{block.mermaid_code}\n```\n\n"
+                # Add Mermaid code block to HTML
+                code_html = block.mermaid_code.replace('<', '&lt;').replace('>', '&gt;')
+                final_html += f'<ac:structured-macro ac:name="code"><ac:parameter ac:name="language">mermaid</ac:parameter><ac:plain-text-body><![CDATA[{code_html}]]></ac:plain-text-body></ac:structured-macro>\n'
                 
-    return {"final_markdown": "\n".join(markdown_lines), "invalidated_blocks": []}
+                # Upload attachment and embed image if available
+                logger.info(f"Compiler Node: block.image_path for {block.block_id} is {block.image_path}")
+                if block.image_path and os.path.exists(block.image_path) and cfm and page_id:
+                    filename = f"diagram_{uuid.uuid4().hex[:8]}.svg"
+                    try:
+                        logger.info(f"Attaching {filename} to Confluence...")
+                        cfm.attach_file(page_id, block.image_path, filename, "image/svg+xml")
+                        final_html += f'<ac:image><ri:attachment ri:filename="{filename}" /></ac:image>\n'
+                        # Clean up the temporary file so it's not saved locally
+                        os.remove(block.image_path)
+                    except Exception as e:
+                        logger.error(f"Failed to attach and embed image {filename}: {e}")
+                        final_html += f"<p><em>[Diagram Image Attachment Failed]</em></p>\n"
+                else:
+                    logger.warning(f"Image path missing or invalid for block {block.block_id}")
+                    final_html += f"<p><em>[Diagram Image Pending or Missing]</em></p>\n"
+            else:
+                final_md += f"{block.text_payload}\n\n"
+                final_html += markdown.markdown(block.text_payload) + "\n"
+                
+    if cfm and page_id:
+        state_html = generate_status_table("Compilation", "✅ Pipeline complete. All diagrams attached and markdown compiled.")
+        start_marker = '<div id="autoarchitect-state-table">'
+        end_marker = '</div><!-- end-state-table -->'
+        full_page_html = f'{start_marker}\n{state_html}\n{end_marker}\n<hr/>\n{final_html}'
+        
+        # Overwrite the page entirely with the perfectly formatted final HTML
+        cfm.update_page(page_id, title=None, new_html=full_page_html)
+                
+    return {"final_markdown": final_md, "invalidated_blocks": []}
 
 def impact_analysis_node(state: PRDGeneratorState):
     """Calculates the logical blast radius of a user's review to trigger targeted rewrites."""

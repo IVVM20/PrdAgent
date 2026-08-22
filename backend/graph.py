@@ -27,6 +27,15 @@ def check_diagram_status(state: PRDGeneratorState):
         return "retry"
     return "compile"
 
+def check_drafting_status(state: PRDGeneratorState):
+    """Conditional edge router for incremental drafting."""
+    if not state.get("blueprint"):
+        return "diagrammer"
+    flattened_blocks = [b for c in state["blueprint"].chapters for b in c.required_blocks]
+    if state.get("current_block_index", 0) >= len(flattened_blocks):
+        return "diagrammer"
+    return "drafting"
+
 def build_graph():
     workflow = StateGraph(PRDGeneratorState)
     
@@ -45,7 +54,14 @@ def build_graph():
     workflow.add_edge("inception", "blueprint")
     workflow.add_edge("blueprint", "research")
     workflow.add_edge("research", "drafting")
-    workflow.add_edge("drafting", "diagrammer")
+    
+    # The Drafting Loop Edge
+    workflow.add_conditional_edges(
+        "drafting",
+        check_drafting_status,
+        {"drafting": "drafting", "diagrammer": "diagrammer"}
+    )
+    
     workflow.add_edge("diagrammer", "linter")
     
     # The Validation Loop Edge

@@ -1,8 +1,8 @@
 # AutoArchitect (PRD Agent)
 
-AutoArchitect is a multi-agent LangGraph pipeline designed to autonomously research, design, and draft massive, highly detailed technical architecture documents from a simple one-sentence prompt.
+AutoArchitect is a multi-agent LangGraph pipeline designed to autonomously research, design, and draft massive, highly detailed technical architecture documents from markdown requirements.
 
-It leverages a "Just-In-Time" (JIT) research approach via `gpt-researcher`, utilizing a localized `open-tavily` search engine to crawl the web for up-to-date technical documentation. It also features a self-healing diagram compilation loop that uses a headless browser to mathematically validate Mermaid diagram syntax before returning the final document.
+It leverages a "Just-In-Time" (JIT) research approach via `gpt-researcher`, utilizing a localized `open-tavily` search engine to crawl the web for up-to-date technical documentation. It features a robust Confluence integration that streams the document block-by-block to your workspace, and a self-healing diagram compilation loop that uses a headless browser to mathematically validate and render Mermaid diagrams.
 
 ---
 
@@ -22,6 +22,7 @@ flowchart TB
         subgraph Tools["Agent Tools"]
             GPTR["GPT-Researcher (Local Source)"]
             MMDC["Mermaid-CLI (Headless Chromium)"]
+            CFM["Confluence Manager"]
         end
         
         subgraph Search_Engine["Open-Tavily API"]
@@ -34,6 +35,8 @@ flowchart TB
         API --> Agents
         Agents --> GPTR
         Agents --> MMDC
+        Agents --> CFM
+        CFM -->|Block-by-Block Sync| Confluence["Atlassian Confluence"]
         GPTR -->|Queries| Tavily
         Tavily --> Redis
         Tavily --> SearxNG
@@ -45,55 +48,12 @@ flowchart TB
 
 ## 🤖 Agent Sequence & Feedback Loop
 
-The generation process is divided into distinct phases. The most powerful feature is the **Linter Feedback Loop**: if the `diagrammer` agent writes invalid Mermaid syntax, the `linter` runs it through a real compiler, captures the crash logs, and feeds them back to the `diagrammer` to fix itself.
+The generation process is divided into distinct phases. The most powerful features are the **Incremental Confluence Sync** and the **Linter Feedback Loop**:
 
-```mermaid
-sequenceDiagram
-    participant User
-    participant API as FastAPI
-    participant LG as LangGraph State
-    participant GPTR as GPT-Researcher
-    participant MMDC as Mermaid Compiler
-
-    User->>API: POST /api/generate-prd
-    API->>LG: Initialize State (Prompt)
-    
-    rect rgb(30, 30, 30)
-        Note right of LG: 1. Inception Phase
-        LG->>LG: Normalize project name
-    end
-    
-    rect rgb(30, 30, 30)
-        Note right of LG: 2. Blueprint Phase
-        LG->>LG: Design document chapters & blocks
-    end
-    
-    rect rgb(30, 30, 30)
-        Note right of LG: 3. Drafting Phase
-        loop For each text block
-            LG->>GPTR: Trigger JIT Research
-            GPTR-->>LG: Return technical context
-            LG->>LG: Draft Markdown content
-        end
-    end
-    
-    rect rgb(30, 45, 30)
-        Note right of LG: 4. Diagram & Linter Loop
-        loop Until Valid (Max 3 retries)
-            LG->>LG: Generate Mermaid Syntax
-            LG->>MMDC: Compile diagram to SVG
-            alt Syntax Error
-                MMDC--xLG: Return terminal traceback
-                LG->>LG: Self-correct syntax
-            else Success
-                MMDC-->>LG: Return code 0
-            end
-        end
-    end
-    
-    LG-->>API: Return massive Markdown HLD
-    API-->>User: JSON Response
-```
+1. **Inception & Blueprint**: Ingests massive Markdown payloads (`requirements_markdown`). Generates a document template and automatically pre-injects an "Original Requirements Context" block to preserve your exact raw input.
+2. **Drafting Phase**: Iterates through each block, executes targeted web research, drafts the content, and pushes it live to Confluence immediately.
+3. **Diagram & Linter Loop**: Generates Mermaid syntax. If the syntax is invalid, it is routed back to the LLM with the compiler crash logs to fix itself.
+4. **Ephemeral Image Rendering**: Valid diagrams are rendered to `.png` locally via Puppeteer. The images are securely uploaded as attachments to Confluence, embedded directly into the page beneath the raw Mermaid code block, and the local files are instantly deleted to preserve disk space.
 
 ---
 
@@ -103,8 +63,11 @@ sequenceDiagram
    ```bash
    cp .env.example .env
    ```
-   Open `.env` and add your `OPENROUTER_API_KEY`. 
-   *(Optional: Bumping `OPENROUTER_MODEL` to a smarter model like `anthropic/claude-3.5-sonnet` will yield significantly better architecture diagrams).*
+   Open `.env` and add your keys:
+   - `OPENROUTER_API_KEY`: Required for the LLM.
+   - `CONFLUENCE_DOMAIN`: e.g., `mti-digital-development.atlassian.net`
+   - `CONFLUENCE_EMAIL`: Your Atlassian login email.
+   - `CONFLUENCE_API_TOKEN`: Your Atlassian API token.
 
 2. **Start the Stack**
    ```bash
@@ -115,28 +78,31 @@ sequenceDiagram
 
 ## 💻 API Usage Examples
 
-The API is exposed on `http://localhost:8001`.
+The API is exposed on `http://localhost:8001/api/generate-prd`. It expects a JSON payload containing the raw requirements and a `template_id` (either `"demo"` or `"standard"`).
 
-### 1. Fast Demo Mode
-Demo mode skips the web research phase and hardcodes the blueprint to exactly 1 chapter and 1 diagram. It is designed to run in under 30 seconds to quickly verify that the LLM connection and the Mermaid-CLI feedback loop are functioning correctly.
+Documents will be generated in your Confluence workspace under the **`PRDAGENT`** space key.
+
+### 1. Fast Demo Template
+Demo mode skips the web research phase and hardcodes the blueprint to exactly 1 chapter and 1 diagram. It is designed to quickly verify the Confluence API connection, image attachment rendering, and the Mermaid-CLI feedback loop.
 
 ```bash
-curl -X POST "http://localhost:8001/api/generate-prd" \
+curl -N -X POST "http://localhost:8001/api/generate-prd" \
      -H "Content-Type: application/json" \
      -d '{
-           "prompt": "A serverless URL shortener on AWS",
-           "is_demo": true
+           "requirements_markdown": "# Serverless URL Shortener\n\n## Goal\nBuild a scalable URL shortener using AWS serverless technologies.\n\n## Constraints\n- Use AWS Lambda\n- Use DynamoDB\n- No containers\n- High throughput",
+           "template_id": "demo",
+           "thread_id": "test-confluence-thread-1"
          }'
 ```
 
 ### 2. Full Architecture Generation
-The standard mode will design a massive, multi-chapter document, execute dozens of concurrent web searches to research technical context, draft the markdown, and compile all diagrams. *(Note: This can take 2-5 minutes depending on the LLM's speed).*
+The standard template will call the LLM to dynamically design a massive, multi-chapter document based on your payload. It executes dozens of concurrent web searches, drafts the markdown, validates diagrams, and renders them to Confluence. *(Note: This can take 2-5 minutes depending on the LLM's speed).*
 
 ```bash
-curl -X POST "http://localhost:8001/api/generate-prd" \
+curl -N -X POST "http://localhost:8001/api/generate-prd" \
      -H "Content-Type: application/json" \
      -d '{
-           "prompt": "A microservices e-commerce platform using Kubernetes and Kafka",
-           "is_demo": false
+           "requirements_markdown": "# Enterprise E-Commerce Platform\n\nBuild a microservices architecture using Kubernetes and Kafka...",
+           "template_id": "standard"
          }'
 ```
