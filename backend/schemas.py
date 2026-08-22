@@ -56,18 +56,20 @@ class HLDDocument(BaseModel):
     title: str
     sections: List[HLDSection] = Field(default_factory=list)
 
-# --- Phase 4: User Review & Blast Radius ---
-class UserReview(BaseModel):
-    target_id: str
-    comment: str
+from typing import Literal
 
-class ImpactReport(BaseModel):
-    global_constraints_added: List[str]
-    invalidated_block_ids: List[str]
-    new_research_queries: List[str]
+# --- Phase 4: User Review & Blast Radius ---
+class ImpactAnalysis(BaseModel):
+    is_ambiguous: bool = Field(description="True if the comment is unclear and requires clarification")
+    clarification_question: Optional[str] = Field(default=None, description="The question to ask the user if ambiguous")
+    intended_action_plan: Optional[str] = Field(default=None, description="The plan of action if the comment is understood")
+    scope: Literal["LOCAL", "GLOBAL", "NONE"] = Field(description="LOCAL if only one block is affected, GLOBAL if multiple blocks or architecture is affected")
+    affected_block_ids: List[str] = Field(default_factory=list, description="IDs of all blocks that need to be regenerated")
 
 # --- LangGraph State ---
 class PRDGeneratorState(TypedDict):
+    thread_id: str
+    is_review_mode: bool
     raw_input: str
     user_reviews: Optional[List[UserReview]]
     inception_seed: Optional[InceptionSeed]

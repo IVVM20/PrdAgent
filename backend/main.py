@@ -48,6 +48,8 @@ async def generate_prd_endpoint(req: ReviewRequest):
             corpus = req.requirements_markdown or req.user_input or ""
             
             inputs = {
+                "thread_id": req.thread_id,
+                "is_review_mode": False,
                 "raw_input": corpus,
                 "template_id": template,
                 "diagram_retries": 0, 
@@ -74,6 +76,35 @@ async def generate_prd_endpoint(req: ReviewRequest):
                     final_payload = {
                         "node": "done",
                         "markdown": state_update.get("final_markdown", ""),
+                        "is_complete": True
+                    }
+                    yield f"data: {json.dumps(final_payload)}\n\n"
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+
+@api.get("/api/review-page")
+async def review_page_endpoint(page_id: str, thread_id: str):
+    async def event_generator():
+        config = {"configurable": {"thread_id": thread_id}}
+        
+        # Inject the review mode flag into the state and run
+        inputs = {"is_review_mode": True, "confluence_page_id": page_id}
+        stream = app.astream(inputs, config=config, stream_mode="updates")
+            
+        async for output in stream:
+            for node_name, state_update in output.items():
+                payload = {
+                    "node": node_name,
+                    "message": f"Finished executing: {node_name}",
+                    "is_complete": False
+                }
+                yield f"data: {json.dumps(payload)}\n\n"
+                
+                if node_name == "compiler" or node_name == "done":
+                    final_payload = {
+                        "node": "done",
+                        "markdown": "Review generated successfully.",
                         "is_complete": True
                     }
                     yield f"data: {json.dumps(final_payload)}\n\n"

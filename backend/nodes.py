@@ -20,7 +20,7 @@ from .schemas import (
     HLDSection,
     ContentBlock,
     DiagramValidationStatus,
-    ImpactReport
+    ImpactAnalysis
 )
 
 # Initialize LLM (DeepSeek via OpenRouter)
@@ -453,6 +453,72 @@ def linter_node(state: PRDGeneratorState):
                     
     return {"hld_document": doc}
 
+async def reviewer_node(state: PRDGeneratorState):
+    """Fetches comments from Confluence, analyzes impact, replies, and invalidates blocks."""
+    logger.info("Starting Reviewer Phase...")
+    cfm = get_confluence(state)
+    page_id = state.get("confluence_page_id")
+    if not cfm or not page_id:
+        logger.warning("No Confluence connection for review.")
+        return state
+    
+    comments = cfm.get_inline_comments(page_id)
+    if not comments:
+        logger.info("No open comments found.")
+        return state
+        
+    doc = state.get("hld_document")
+    if not doc:
+        return state
+        
+    doc_text = ""
+    for sec in doc.sections:
+        doc_text += f"## {sec.title}\n"
+        for b in sec.blocks:
+            doc_text += f"[BLOCK_ID: {b.block_id}]\n{b.text_payload or b.mermaid_code or b.intent}\n"
+            
+    invalidated = state.get("invalidated_blocks", [])
+    
+    for c in comments:
+        comment_id = c["id"]
+        # v2 API inline comment structure has body.plain.value for comment text
+        comment_text = c.get("body", {}).get("plain", {}).get("value", "Unknown comment")
+        
+        prompt = f"""
+        You are the Reviewer Agent. Analyze this user comment on the document:
+        "{comment_text}"
+        
+        Here is the current document state with block IDs:
+        {doc_text}
+        
+        If the comment is ambiguous, set is_ambiguous=True and write a clarification_question.
+        If the comment is understood, set intended_action_plan and determine the scope (LOCAL or GLOBAL) and list the affected_block_ids that need to be rewritten to accommodate this change.
+        """
+        
+        try:
+            analysis = await llm.with_structured_output(ImpactAnalysis).ainvoke(prompt)
+            if analysis.is_ambiguous and analysis.clarification_question:
+                logger.info(f"Comment {comment_id} ambiguous. Replying...")
+                cfm.reply_to_comment(page_id, comment_id, analysis.clarification_question)
+            elif not analysis.is_ambiguous:
+                logger.info(f"Comment {comment_id} understood. Affected blocks: {analysis.affected_block_ids}")
+                cfm.reply_to_comment(page_id, comment_id, f"Plan accepted: {analysis.intended_action_plan}. Updating document...")
+                for bid in analysis.affected_block_ids:
+                    if bid not in invalidated:
+                        invalidated.append(bid)
+                cfm.resolve_comment(comment_id)
+        except Exception as e:
+            logger.error(f"Error during impact analysis: {e}")
+            
+    # Mark blocks as pending
+    for sec in doc.sections:
+        for b in sec.blocks:
+            if b.block_id in invalidated:
+                b.validation_status = DiagramValidationStatus.PENDING
+                
+    state["invalidated_blocks"] = invalidated
+    return state
+
 def compiler_node(state: PRDGeneratorState):
     """Compiles the final markdown document and updates Confluence with attached images."""
     import markdown
@@ -460,10 +526,26 @@ def compiler_node(state: PRDGeneratorState):
     doc = state["hld_document"]
     
     final_md = f"# {doc.title}\n\n"
-    final_html = f"<h1>{doc.title}</h1>\n"
+    
+    # Hybrid UI: Status Macro + Webhook Button
+    api_base = "http://localhost:8000" # We will trigger this locally or via ngrok in prod
+    page_id = state.get("confluence_page_id", "123")
+    thread_id = state.get("thread_id", "default_thread")
+    status_color = "Green"
+    status_text = "FINALIZED - WAITING FOR REVIEW"
+    
+    ui_html = f"""
+    <ac:structured-macro ac:name="status">
+        <ac:parameter ac:name="colour">{status_color}</ac:parameter>
+        <ac:parameter ac:name="title">{status_text}</ac:parameter>
+    </ac:structured-macro>
+    <a href="{api_base}/api/review-page?page_id={page_id}&amp;thread_id={thread_id}">🚀 Trigger Agent Review</a>
+    <hr/>
+    """
+    
+    final_html = ui_html + f"<h1>{doc.title}</h1>\n"
     
     cfm = get_confluence(state)
-    page_id = state.get("confluence_page_id")
     
     for section in doc.sections:
         final_md += f"## {section.title}\n\n"

@@ -105,6 +105,36 @@ class ConfluenceManager:
             
         self.update_page(page_id, title, new_html)
 
+    def get_inline_comments(self, page_id: str) -> list:
+        url = f"{self.base_url}/wiki/api/v2/pages/{page_id}/inline-comments?body-format=plain"
+        res = requests.get(url, headers=self.headers, auth=self.auth)
+        if res.ok:
+            return [c for c in res.json().get("results", []) if c.get("status") != "resolved"]
+        return []
+
+    def reply_to_comment(self, page_id: str, parent_comment_id: str, reply_text: str):
+        # In Confluence v1, a reply is just a comment whose container is the page, but parent is the comment?
+        # Actually, in v1, to reply to a comment, the container is the page and we pass 'parent' with the comment id.
+        # Wait, easiest is container={"id": page_id, "type": "page"}, ancestors=[{"id": parent_comment_id}]
+        # Let's try v1 for creating comments.
+        url = f"{self.base_url}/wiki/rest/api/content"
+        payload = {
+            "type": "comment",
+            "container": {"id": page_id, "type": "page"},
+            "ancestors": [{"id": parent_comment_id}],
+            "body": {"storage": {"value": f"<p>{reply_text}</p>", "representation": "storage"}}
+        }
+        res = requests.post(url, headers=self.headers, auth=self.auth, json=payload)
+        if not res.ok:
+            logger.error(f"Error replying to comment: {res.text}")
+
+    def resolve_comment(self, comment_id: str):
+        url = f"{self.base_url}/wiki/api/v2/inline-comments/{comment_id}"
+        payload = {"status": "resolved"}
+        res = requests.put(url, headers=self.headers, auth=self.auth, json=payload)
+        if not res.ok:
+            logger.error(f"Error resolving comment: {res.text}")
+
     def attach_file(self, page_id: str, file_path: str, filename: str, content_type: str = "image/png") -> None:
         url = f"{self.base_url}/wiki/rest/api/content/{page_id}/child/attachment"
         headers = {

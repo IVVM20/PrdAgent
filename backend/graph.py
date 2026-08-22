@@ -9,7 +9,7 @@ from .nodes import (
     diagrammer_node,
     linter_node,
     compiler_node,
-    impact_analysis_node
+    reviewer_node
 )
 
 def check_diagram_status(state: PRDGeneratorState):
@@ -36,6 +36,11 @@ def check_drafting_status(state: PRDGeneratorState):
         return "diagrammer"
     return "drafting"
 
+def check_entry(state: PRDGeneratorState):
+    if state.get("is_review_mode"):
+        return "reviewer"
+    return "inception"
+
 def build_graph():
     workflow = StateGraph(PRDGeneratorState)
     
@@ -47,10 +52,14 @@ def build_graph():
     workflow.add_node("diagrammer", diagrammer_node)
     workflow.add_node("linter", linter_node)
     workflow.add_node("compiler", compiler_node)
-    workflow.add_node("impact_analysis", impact_analysis_node)
+    workflow.add_node("reviewer", reviewer_node)
     
-    # Define the standard execution flow
-    workflow.set_entry_point("inception")
+    # Conditional Entry Point
+    workflow.set_conditional_entry_point(
+        check_entry,
+        {"reviewer": "reviewer", "inception": "inception"}
+    )
+    
     workflow.add_edge("inception", "blueprint")
     workflow.add_edge("blueprint", "research")
     workflow.add_edge("research", "drafting")
@@ -71,8 +80,10 @@ def build_graph():
         {"retry": "diagrammer", "compile": "compiler"}
     )
     
-    # The Blast Radius Edge (Graph awaits here until a review is submitted)
-    workflow.add_edge("impact_analysis", "research")
+    # The Review Loop Edge
+    # If the reviewer invalidates blocks, they must be drafted again
+    # We set current_block_index back to 0 in reviewer node if we want to re-draft
+    workflow.add_edge("reviewer", "drafting")
     
     # End node after compilation
     workflow.add_edge("compiler", END)
